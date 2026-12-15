@@ -703,10 +703,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+            auto it = states.begin();
+            if (&*it == keep) {
+                ++it;
+            }
+            if (it == states.end()) {
+                SRV_WRN("%s", " - not enough room without removing the entry to restore, skipping\n");
+                return nullptr;
+            }
 
-            pop_oldest();
+            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+                    it->size() / (1024.0 * 1024.0));
+
+            save_to_disk(*it);
+            states.erase(it);
         }
     }
 
@@ -1030,6 +1040,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
             if (f_keep < 0.5f) {
+                update_cache = true;
+            }
+
+            // with a long shared prefix f_keep stays high, but the private part of the old prompt is still lost
+            const int64_t n_discard = (int64_t) ret->prompt->tokens.size() - (int64_t) (f_sim_best*task.tokens.size());
+            if (cache_min_discard > 0 && n_discard >= cache_min_discard) {
+                SLT_INF(*ret, "saving to prompt cache: %lld tokens would be discarded (>= %d)\n", (long long) n_discard, cache_min_discard);
                 update_cache = true;
             }
         }

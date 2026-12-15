@@ -394,6 +394,16 @@ struct server_slot {
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
+        if (getenv("LLAMA_ARG_CACHE_MIN_DISCARD")) {
+            size_t ckpt_size = 0;
+            for (const auto & ckpt : prompt.checkpoints) {
+                ckpt_size += ckpt->size();
+            }
+            SLT_INF(*this, "prompt cache save: %d tokens, state %.1f MiB (draft %.1f), %zu checkpoints %.1f MiB, %.0f ms, cache %.1f MiB\n",
+                    (int) prompt.tokens.size(), cur_size_tgt / 1048576.0, cur_size_dft / 1048576.0, prompt.checkpoints.size(), ckpt_size / 1048576.0,
+                    (ggml_time_us() - t_start) / 1000.0, prompt_cache.size() / 1048576.0);
+        }
+
         return true;
     }
 
@@ -1551,6 +1561,11 @@ private:
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
 
+        if (const char * v = getenv("LLAMA_ARG_CACHE_MIN_DISCARD")) {
+            slot_sched.cache_min_discard = std::max(0, atoi(v));
+            SRV_INF("prompt cache: save a slot when >= %d tokens would be discarded\n", slot_sched.cache_min_discard);
+        }
+
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
         {
@@ -2092,9 +2107,17 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
-
         const auto lora = get_task_lora(task);
+
+        // saving the old state must not evict the state that is restored next
+        {
+            int   lcp    = 0;
+            float f_keep = -1.0f;
+            const auto it = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp, f_keep);
+            prompt_cache->keep = it != prompt_cache->states.cend() ? &*it : nullptr;
+        }
+        slot.prompt_save(*prompt_cache);
+        prompt_cache->keep = nullptr;
 
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
