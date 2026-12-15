@@ -91,6 +91,9 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // alloc() does not evict this state (the one about to be restored)
+    const server_prompt_cache_state * keep = nullptr;
+
     size_t size() const;
 
     size_t n_tokens() const;
@@ -132,6 +135,9 @@ struct server_slot_plan {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
+    // save the slot to the prompt cache when at least this many tokens would be discarded (0 = off)
+    int32_t cache_min_discard = 0;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
