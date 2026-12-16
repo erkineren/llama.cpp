@@ -58,6 +58,9 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // llmd fork: free the compute buffers, returns the bytes released (see llama_sched_release)
+    size_t sched_release();
+
     void synchronize();
 
     const llama_model   & get_model()   const;

@@ -845,7 +845,9 @@ struct mtmd_context {
     std::unique_ptr<mtmd_subcontext> ctx_v; // vision
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
     mtmd_output output;
-    mtmd_embd_cache embd_cache; // guarded by compute_mutex
+    // guarded by compute_mutex
+    // llmd fork: a shared_ptr, so the GPU copy of this context can use it too (mtmd_share_embd_cache)
+    std::shared_ptr<mtmd_embd_cache> embd_cache = std::make_shared<mtmd_embd_cache>();
 
     // generation context
     std::unique_ptr<mtmd_subcontext> ctx_gen_a; // audio
@@ -931,11 +933,11 @@ struct mtmd_context {
             const size_t req_mib = static_cast<size_t>(ctx_params.embd_cache_size_mib);
             if (req_mib > max_mib) {
                 LOG_WRN("%s: embd_cache_size_mib (%zu) exceeds address space, capping to %zu MiB\n", __func__, req_mib, max_mib);
-                embd_cache.limit = max_mib * mib;
+                embd_cache->limit = max_mib * mib;
             } else {
-                embd_cache.limit = req_mib * mib;
+                embd_cache->limit = req_mib * mib;
             }
-            LOG_INF("%s: image embedding cache enabled, limit %zu MiB\n", __func__, embd_cache.limit / mib);
+            LOG_INF("%s: image embedding cache enabled, limit %zu MiB\n", __func__, embd_cache->limit / mib);
         }
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
@@ -5088,7 +5090,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
             return 1;
         }
     }
-    auto & cache = batch->ctx->embd_cache;
+    auto & cache = *batch->ctx->embd_cache;
     if (!cache.enabled() || batch->entries.front()->type != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
         return mtmd_encode_entries(batch->ctx, batch->entries, batch->output);
     }
@@ -5241,6 +5243,37 @@ int32_t mtmd_batch_encode(mtmd_batch * batch) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 1;
     }
+}
+
+void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx) {
+    GGML_ASSERT(batch != nullptr && ctx != nullptr);
+    GGML_ASSERT(batch->ctx->n_embd_out() == ctx->n_embd_out() && "mtmd_batch_set_ctx: the contexts have a different embedding width");
+    if (batch->ctx != ctx && batch->output.tensor) {
+        // the output may live in a device buffer of the old context, keep a host copy instead
+        batch->output.data();
+        batch->output.release_buffer();
+    }
+    batch->ctx = ctx;
+}
+
+bool mtmd_batch_is_cached(mtmd_batch * batch) {
+    auto & cache = *batch->ctx->embd_cache;
+    if (!cache.enabled() || batch->entries.empty() || batch->entries.front()->type != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+        return false;
+    }
+    const size_t n_embd = batch->ctx->n_embd_out();
+    for (const auto * chunk : batch->entries) {
+        const std::string key = mtmd_embd_cache_key(batch->ctx, chunk);
+        const auto * hit = key.empty() ? nullptr : cache.get(key);
+        if (!hit || hit->size() != (size_t) mtmd_input_chunk_get_n_tokens(chunk) * n_embd) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void mtmd_share_embd_cache(mtmd_context * dst, const mtmd_context * src) {
+    dst->embd_cache = src->embd_cache;
 }
 
 float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk) {
