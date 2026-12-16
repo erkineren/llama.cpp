@@ -386,6 +386,14 @@ MTMD_API int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk
 MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
 
+// llmd fork: encode a batch with another context of the same mmproj file (e.g. a copy on the GPU)
+// the encoded output stays in the batch, so the batch can be pointed back before that context is freed
+MTMD_API void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx);
+// llmd fork: true if every chunk of the batch is in the image embedding cache (nothing to encode)
+MTMD_API bool mtmd_batch_is_cached(mtmd_batch * batch);
+// llmd fork: let dst use the image embedding cache of src (LLAMA_ARG_MTMD_EMBD_CACHE_MIB)
+MTMD_API void mtmd_share_embd_cache(mtmd_context * dst, const mtmd_context * src);
+
 
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.

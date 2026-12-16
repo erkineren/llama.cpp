@@ -868,8 +868,8 @@ struct mtmd_context {
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
     std::vector<float> out_embd; // image embedding vector
 
-    // llmd fork: see mtmd_embd_cache, guarded by compute_mutex
-    mtmd_embd_cache embd_cache;
+    // llmd fork: see mtmd_embd_cache; shared with the GPU copy of this context (mtmd_share_embd_cache)
+    std::shared_ptr<mtmd_embd_cache> embd_cache = std::make_shared<mtmd_embd_cache>();
 
     // generation context
     std::unique_ptr<mtmd_subcontext> ctx_gen_a; // audio
@@ -958,8 +958,8 @@ struct mtmd_context {
         }
 
         if (const char * v = getenv("LLAMA_ARG_MTMD_EMBD_CACHE_MIB")) {
-            embd_cache.limit = (size_t) std::max(0, atoi(v)) * 1024 * 1024;
-            if (embd_cache.enabled()) {
+            embd_cache->limit = (size_t) std::max(0, atoi(v)) * 1024 * 1024;
+            if (embd_cache->enabled()) {
                 LOG_INF("%s: image embedding cache: %d MiB\n", __func__, atoi(v));
             }
         }
@@ -4952,7 +4952,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     }
 
     auto * ctx = batch->ctx;
-    auto & cache = ctx->embd_cache;
+    auto & cache = *ctx->embd_cache;
     if (!cache.enabled()) {
         return mtmd_encode_entries(ctx, batch->entries, batch->output_embd);
     }
@@ -5062,6 +5062,32 @@ static int32_t mtmd_encode_entries(mtmd_context * ctx, const std::vector<const m
         batch_chunk.get(),
         out_embd);
     return res;
+}
+
+void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx) {
+    GGML_ASSERT(batch != nullptr && ctx != nullptr);
+    GGML_ASSERT(batch->ctx->n_embd_out() == ctx->n_embd_out() && "mtmd_batch_set_ctx: the contexts have a different embedding width");
+    batch->ctx = ctx;
+}
+
+bool mtmd_batch_is_cached(mtmd_batch * batch) {
+    auto & cache = *batch->ctx->embd_cache;
+    if (!cache.enabled() || batch->entries.empty()) {
+        return false;
+    }
+    const size_t n_embd = batch->ctx->n_embd_out();
+    for (const auto * chunk : batch->entries) {
+        const std::string key = mtmd_embd_cache_key(chunk);
+        const auto * hit = key.empty() ? nullptr : cache.get(key);
+        if (!hit || hit->size() != (size_t) mtmd_input_chunk_get_n_tokens(chunk) * n_embd) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void mtmd_share_embd_cache(mtmd_context * dst, const mtmd_context * src) {
+    dst->embd_cache = src->embd_cache;
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {

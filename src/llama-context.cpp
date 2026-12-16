@@ -690,7 +690,7 @@ llama_context::~llama_context() {
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
-    if (!model.no_alloc() && !opt_ctx) {
+    if (sched && !model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
             ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -965,17 +965,69 @@ llama_context * llama_context::sched_shared_parent() const {
 
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
-    if (root != this) {
+    if (root != this && root->sched) {
         ggml_backend_sched_synchronize(root->sched.get());
     }
     for (llama_context * child : root->ctx_children) {
-        if (child != this) {
+        if (child != this && child->sched) {
             ggml_backend_sched_synchronize(child->sched.get());
         }
     }
 }
 
+// llmd fork: free the compute buffers, the next encode() / decode() reserves them again
+// the weights and the memory (KV cache, recurrent state) are not touched
+// a draft context allocates its graphs in the compute buffers of its target (sched_shared_parent) and the buffers are
+// freed with their last user, so the whole family releases its schedulers together, the children first
+size_t llama_context::sched_release() {
+    llama_context * root = sched_child && ctx_parent ? ctx_parent : this;
+
+    auto release = [](llama_context * c, bool count) -> size_t {
+        if (!c->sched) {
+            return 0;
+        }
+
+        c->synchronize();
+
+        size_t n = 0;
+        if (count) {
+            for (auto * backend : c->backend_ptrs) {
+                n += ggml_backend_sched_get_buffer_size(c->sched.get(), backend);
+            }
+        }
+
+        c->gf_res_prev_active = nullptr;
+        for (auto & res : c->gf_res_prev) {
+            res->reset();
+        }
+        c->gf_res_reserve->reset();
+        c->sched.reset();
+
+        c->sched_need_reserve = true;
+
+        return n;
+    };
+
+    size_t released = 0;
+    for (llama_context * child : root->ctx_children) {
+        // a child counts only if it has buffers of its own
+        released += release(child, !child->sched_child);
+    }
+    released += release(root, true);
+
+    if (released > 0) {
+        LLAMA_LOG_INFO("%s: released %.2f MiB of compute buffers\n", __func__, released / (1024.0 * 1024.0));
+    }
+
+    return released;
+}
+
 void llama_context::sched_reserve() {
+    // llmd fork: after llama_sched_release the parent reserves first, so that this context shares its buffers again
+    if (sched_child && ctx_parent && !ctx_parent->sched) {
+        ctx_parent->sched_reserve();
+    }
+
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
 
@@ -4549,7 +4601,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
-    if (model.no_alloc()) {
+    if (!sched) {
+        // the compute buffers were released (llama_sched_release), nothing to count
+    } else if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
@@ -5088,6 +5142,10 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+size_t llama_sched_release(llama_context * ctx) {
+    return ctx->sched_release();
 }
 
 float * llama_get_logits(llama_context * ctx) {
