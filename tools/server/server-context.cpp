@@ -35,6 +35,7 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <functional>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -908,9 +909,17 @@ struct server_slot {
     }
 };
 
+// llmd fork: encode images on the GPU when the projector is kept on the host (LLAMA_ARG_MMPROJ_VRAM_SWAP)
+// acquire() frees the compute buffers of the LLM and returns a GPU copy of the projector, or nullptr to encode on the host
+// release() frees that copy, the next decode reserves the compute buffers again
+struct mtmd_vram_swap {
+    std::function<mtmd_context *()>     acquire;
+    std::function<void(mtmd_context *)> release;
+};
+
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, const mtmd_vram_swap * swap = nullptr) {
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
@@ -937,7 +946,23 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    // llmd fork: borrow the GPU only if something has to be encoded
+    mtmd_context * gpu = nullptr;
+    if (swap != nullptr && swap->acquire && !mtmd_batch_is_cached(mbatch.get())) {
+        gpu = swap->acquire();
+        if (gpu != nullptr) {
+            mtmd_batch_set_ctx(mbatch.get(), gpu);
+        }
+    }
+
     res = mtmd_batch_encode(mbatch.get());
+
+    if (gpu != nullptr) {
+        // the output is in the batch, give the memory back before the decode reserves the compute buffers
+        mtmd_batch_set_ctx(mbatch.get(), mctx);
+        swap->release(gpu);
+    }
+
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -951,7 +976,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out, const mtmd_vram_swap * swap = nullptr) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
@@ -1018,7 +1043,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
     // otherwise, the batch is either uninitialized or is used up
     // we need to create & encode a new batch
-    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+    if (encode_mtmd_chunk(slot, mbatch, idx, swap) != 0) {
         return -1;
     }
 
@@ -1070,6 +1095,12 @@ public:
     mtmd_helper_cap mtmd_cap = {};
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
+
+    // llmd fork: see mtmd_vram_swap
+    mtmd_vram_swap mmproj_swap;
+    mtmd_context_params mmproj_swap_params = mtmd_context_params_default();
+    std::string mmproj_swap_marker;
+    size_t mmproj_swap_need = 0; // bytes the GPU copy of the projector needs (weights + compute)
     const llama_vocab * vocab = nullptr;
 
     // prompt of the "asr" chat template, for live ASR
@@ -1438,6 +1469,57 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+
+            // llmd fork: encode images on the GPU with the idle compute buffers of the LLM
+            if (const char * v = getenv("LLAMA_ARG_MMPROJ_VRAM_SWAP"); v && atoi(v) > 0 && !params_base.mmproj_use_gpu && !is_resume) {
+                mmproj_swap_marker = media_marker;
+                mmproj_swap_params = mparams;
+                mmproj_swap_params.use_gpu                     = true;
+                mmproj_swap_params.warmup                      = false; // a warmup encode would double the cost
+                mmproj_swap_params.media_marker                = mmproj_swap_marker.c_str();
+                mmproj_swap_params.progress_callback           = nullptr;
+                mmproj_swap_params.progress_callback_user_data = nullptr;
+                for (const auto & [dev, bytes] : mtmd_get_memory_usage(mmproj_path.c_str(), mmproj_swap_params).backend_mem_usage) {
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        mmproj_swap_need += bytes;
+                    }
+                }
+                SRV_INF("mmproj vram swap: enabled, the projector needs %.1f MiB on the GPU\n", mmproj_swap_need / (1024.0 * 1024.0));
+
+                mmproj_swap.acquire = [this]() -> mtmd_context * {
+                    const int64_t t_start = ggml_time_us();
+                    ggml_backend_dev_t dev = params_base.mmproj_device ? params_base.mmproj_device : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                    if (dev == nullptr) {
+                        return nullptr;
+                    }
+                    size_t released = llama_sched_release(ctx_tgt);
+                    if (ctx_dft) {
+                        released += llama_sched_release(ctx_dft);
+                    }
+                    // a projector that does not fit would spill into shared memory on Windows, encode on the host then
+                    size_t free = 0, total = 0;
+                    ggml_backend_dev_memory(dev, &free, &total);
+                    const size_t margin = 256u * 1024 * 1024;
+                    if (free < mmproj_swap_need + margin) {
+                        SRV_WRN("mmproj vram swap: %.1f MiB free after releasing %.1f MiB, %.1f MiB needed, encoding on the host\n",
+                                free / 1048576.0, released / 1048576.0, (mmproj_swap_need + margin) / 1048576.0);
+                        return nullptr;
+                    }
+                    mmproj_swap_params.device = dev;
+                    mtmd_context * gpu = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mmproj_swap_params);
+                    if (gpu == nullptr) {
+                        SRV_WRN("%s", "mmproj vram swap: could not load the projector on the GPU, encoding on the host\n");
+                        return nullptr;
+                    }
+                    mtmd_share_embd_cache(gpu, mctx);
+                    SRV_INF("mmproj vram swap: released %.1f MiB, projector on the GPU after %.0f ms\n",
+                            released / 1048576.0, (ggml_time_us() - t_start) / 1000.0);
+                    return gpu;
+                };
+                mmproj_swap.release = [](mtmd_context * gpu) {
+                    mtmd_free(gpu);
+                };
+            }
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -4428,7 +4510,7 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out, mmproj_swap.acquire ? &mmproj_swap : nullptr);
                         });
 
                         if (res != 0) {
@@ -4631,7 +4713,7 @@ private:
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx, mmproj_swap.acquire ? &mmproj_swap : nullptr);
                 });
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }

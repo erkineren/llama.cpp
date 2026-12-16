@@ -622,7 +622,7 @@ llama_context::~llama_context() {
     synchronize();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
-    if (!model.no_alloc() && !opt_ctx) {
+    if (sched && !model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
             ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -764,6 +764,34 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
+}
+
+// llmd fork: free the compute buffers, the next encode() / decode() reserves them again
+// the weights and the memory (KV cache, recurrent state) are not touched
+size_t llama_context::sched_release() {
+    if (!sched) {
+        return 0;
+    }
+
+    synchronize();
+
+    size_t released = 0;
+    for (auto * backend : backend_ptrs) {
+        released += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+    }
+
+    gf_res_prev_active = nullptr;
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_reserve->reset();
+    sched.reset();
+
+    sched_need_reserve = true;
+
+    LLAMA_LOG_INFO("%s: released %.2f MiB of compute buffers\n", __func__, released / (1024.0 * 1024.0));
+
+    return released;
 }
 
 void llama_context::sched_reserve() {
@@ -4195,7 +4223,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
-    if (model.no_alloc()) {
+    if (!sched) {
+        // the compute buffers were released (llama_sched_release), nothing to count
+    } else if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
@@ -4721,6 +4751,10 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+size_t llama_sched_release(llama_context * ctx) {
+    return ctx->sched_release();
 }
 
 float * llama_get_logits(llama_context * ctx) {
