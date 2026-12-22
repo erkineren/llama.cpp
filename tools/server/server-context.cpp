@@ -972,6 +972,8 @@ struct server_slot {
 struct mtmd_vram_swap {
     std::function<mtmd_context *()>     acquire;
     std::function<void(mtmd_context *)> release;
+    size_t prefetch_bytes = 0; // encode the next images of the prompt into the embedding cache, up to this many bytes (0 = off)
+    size_t row_bytes      = 0; // bytes of one embedding row
 };
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
@@ -1013,6 +1015,40 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     }
 
     res = mtmd_batch_encode(mbatch.get());
+
+    // llmd fork: while the projector is on the GPU, encode the next images of the prompt into the embedding cache,
+    // so each of them does not load the projector again; the decode between them then finds them in the cache
+    if (gpu != nullptr && res == 0 && swap->prefetch_bytes > 0) {
+        const int64_t t_start = ggml_time_us();
+        size_t bytes = 0;
+        int    n_pre = 0;
+        size_t j     = idx;
+        while (true) {
+            auto [next, next_idx] = input_tokens.find_next_media_chunk(j);
+            if (next == nullptr) {
+                break;
+            }
+            j = next_idx;
+            if (mtmd_input_chunk_get_type(next->get()) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                continue;
+            }
+            bytes += mtmd_input_chunk_get_n_tokens(next->get()) * swap->row_bytes;
+            if (bytes > swap->prefetch_bytes) {
+                break;
+            }
+            mtmd::batch_ptr pre(mtmd_batch_init(gpu));
+            if (mtmd_batch_add_chunk(pre.get(), next->get()) != 0 || mtmd_batch_is_cached(pre.get())) {
+                continue;
+            }
+            if (mtmd_batch_encode(pre.get()) != 0) {
+                break;
+            }
+            n_pre++;
+        }
+        if (n_pre > 0) {
+            SLT_INF(slot, "mmproj vram swap: %d more image(s) encoded into the cache in %.0f ms\n", n_pre, (ggml_time_us() - t_start) / 1000.0);
+        }
+    }
 
     if (gpu != nullptr) {
         // the output is in the batch, give the memory back before the decode reserves the compute buffers
@@ -1616,6 +1652,9 @@ private:
                 mmproj_swap.release = [](mtmd_context * gpu) {
                     mtmd_free(gpu);
                 };
+                // half of the embedding cache, so the prefetched images do not evict each other
+                mmproj_swap.prefetch_bytes = (size_t) std::max(0, params_base.mtmd_embd_cache_mib) * 1024 * 1024 / 2;
+                mmproj_swap.row_bytes      = (size_t) llama_model_n_embd_inp(model_tgt) * sizeof(float);
             }
 
             init_opt.video_params.fps_target = params_base.video_fps;
